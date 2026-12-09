@@ -1,0 +1,119 @@
+import subprocess
+from pathlib import Path
+import yt_dlp
+
+MAX_TELEGRAM_BYTES = 49 * 1024 * 1024  # 49 MB safety margin under Telegram's 50 MB limit
+
+
+class DownloadError(Exception):
+    """Raised when media cannot be downloaded or converted."""
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0:
+        raise DownloadError(f"ffmpeg failed: {proc.stderr.strip() or 'unknown error'}")
+
+
+def download_media(
+    url: str, workdir: Path, cookies_file: str | None = None
+) -> Path:
+    """Download media from a social media URL using yt-dlp."""
+    out_template = str(workdir / "source.%(ext)s")
+    ydl_opts: dict = {
+        "outtmpl": out_template,
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "merge_output_format": "mp4",
+        "max_filesize": 150 * 1024 * 1024,
+    }
+    if cookies_file and Path(cookies_file).is_file():
+        ydl_opts["cookiefile"] = cookies_file
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            if info is None:
+                raise DownloadError("No downloadable media found at that URL.")
+            filename = ydl.prepare_filename(info)
+    except yt_dlp.utils.DownloadError as exc:
+        raise DownloadError(str(exc).splitlines()[-1]) from exc
+
+    downloaded = Path(filename)
+    if not downloaded.exists():
+        # yt-dlp may have merged into .mp4
+        candidates = list(workdir.glob("source.*"))
+        if not candidates:
+            raise DownloadError("Downloaded file was not created.")
+        downloaded = candidates[0]
+
+    return downloaded
+
+
+def to_mp4_animation(src: Path, workdir: Path) -> Path:
+    """Convert source media into an audio-free, Telegram-compatible MP4 animation."""
+    out_path = workdir / "animation.mp4"
+    _run_ffmpeg(
+        [
+            "-i",
+            str(src),
+            "-an",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+    )
+    return out_path
+
+
+def to_true_gif(
+    src: Path, workdir: Path, max_bytes: int = MAX_TELEGRAM_BYTES
+) -> Path:
+    """Convert source media into a true .gif file using a two-pass palette."""
+    if src.suffix.lower() == ".gif" and src.stat().st_size <= max_bytes:
+        return src
+
+    out_path = workdir / "animation.gif"
+    palette_path = workdir / "palette.png"
+
+    # Try progressively smaller presets until under Telegram's size limit
+    presets = [
+        (15, 480),
+        (12, 360),
+        (10, 320),
+        (8, 240),
+    ]
+
+    for fps, width in presets:
+        vf_scale = f"fps={fps},scale={width}:-1:flags=lanczos"
+        _run_ffmpeg(["-i", str(src), "-vf", f"{vf_scale},palettegen", str(palette_path)])
+        _run_ffmpeg(
+            [
+                "-i",
+                str(src),
+                "-i",
+                str(palette_path),
+                "-lavfi",
+                f"{vf_scale} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=5",
+                str(out_path),
+            ]
+        )
+        if out_path.stat().st_size <= max_bytes:
+            return out_path
+
+    raise DownloadError(
+        "Clip is too long to fit under Telegram's 50 MB limit as a true .gif."
+    )
